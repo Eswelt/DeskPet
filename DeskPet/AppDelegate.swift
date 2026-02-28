@@ -57,7 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setupChatWindow() {
         let host = NSHostingView(rootView: ChatView())
-        host.frame = NSRect(x: 0, y: 0, width: 520, height: 680)
+        host.frame = NSRect(x: 0, y: 0, width: 860, height: 680)
 
         let w = NSWindow(
             contentRect: host.frame,

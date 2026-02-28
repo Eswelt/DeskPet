@@ -73,9 +73,24 @@ struct CursorTextView: NSViewRepresentable {
                                       height: .greatestFiniteMagnitude)
         }
 
-        // ✅ 关键：如果用户正在输入，且不在听写，就不要用旧的 SwiftUI text 覆盖回去
+        // ✅ 关键：如果用户正在输入，且不在听写，不要把旧 state 回写覆盖掉本地编辑
         let isEditingHere = (tv.window?.firstResponder as? NSTextView) == tv
-        if isEditingHere && !followCursor && !text.isEmpty {
+        if isEditingHere && !followCursor {
+            // 允许显式清空（例如 Send 后 input=""）
+            if text.isEmpty && !tv.string.isEmpty {
+                context.coordinator.isProgrammaticText = true
+                tv.string = ""
+                context.coordinator.isProgrammaticText = false
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            } else {
+                // 用户正在编辑时，以 NSTextView 当前值为准，避免首字符被旧 state 覆盖
+                if text != tv.string {
+                    DispatchQueue.main.async {
+                        self.text = tv.string
+                        self.selection = tv.selectedRange()
+                    }
+                }
+            }
             context.coordinator.recalcHeight()
             nsView.hasVerticalScroller = height >= maxHeight - 0.5
             return

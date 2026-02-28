@@ -102,6 +102,12 @@ struct ChatMessage: Identifiable {
     }
 }
 
+struct ChatBookmark: Identifiable, Equatable {
+    let id: UUID
+    let messageID: UUID
+    var title: String
+}
+
 struct ChatView: View {
     @StateObject private var speechIO = SpeechIO()
 
@@ -119,105 +125,248 @@ struct ChatView: View {
     // 语音插入控制：锚点 + 上次 partial 长度
     @State private var sttAnchor: Int? = nil
     @State private var sttLen: Int = 0
+    @State private var bookmarks: [ChatBookmark] = []
+    @State private var isDirectoryCollapsed = false
+    @State private var editingBookmarkID: UUID? = nil
+    @State private var editingBookmarkTitle = ""
+
+    private let bottomAnchorID = "chat-bottom-anchor"
 
     var body: some View {
-        VStack(spacing: 12) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(messages) { m in
-                        HStack(alignment: .top) {
-                            if m.role == .assistant {
-                                Text(m.text)
-                                    .textSelection(.enabled)
-                                    .multilineTextAlignment(.leading)
-                                Spacer(minLength: 40)
-                            } else {
-                                Spacer(minLength: 40)
-                                Text(m.text)
-                                    .textSelection(.enabled)
-                                    .multilineTextAlignment(.leading)
-                                    .padding(10)
-                                    .background(Color.accentColor.opacity(0.20))
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+        ScrollViewReader { proxy in
+            HStack(spacing: 0) {
+                directoryPanel(proxy: proxy)
+                .frame(width: isDirectoryCollapsed ? 46 : 220)
+                .background(Color(NSColor.windowBackgroundColor).opacity(0.65))
+
+                Divider()
+
+                chatPanel(proxy: proxy)
+            }
+            .frame(minWidth: 760, minHeight: 680)
+        }
+    }
+
+    @ViewBuilder
+    private func directoryPanel(proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if !isDirectoryCollapsed {
+                    Text("目录")
+                        .font(.headline)
+                }
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isDirectoryCollapsed.toggle()
+                    }
+                } label: {
+                    Image(systemName: isDirectoryCollapsed ? "sidebar.left" : "sidebar.right")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+
+            if isDirectoryCollapsed {
+                Spacer()
+            } else {
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if bookmarks.isEmpty {
+                            Text("暂无书签")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ForEach(bookmarks) { bookmark in
+                                bookmarkRow(bookmark, proxy: proxy)
                             }
                         }
                     }
+                    .padding(.horizontal, 12)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bookmarkRow(_ bookmark: ChatBookmark, proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 6) {
+            if editingBookmarkID == bookmark.id {
+                TextField("目录名称", text: $editingBookmarkTitle, onCommit: {
+                    commitRenameBookmark(bookmarkID: bookmark.id)
+                })
+                .textFieldStyle(.roundedBorder)
+            } else {
+                Button {
+                    withAnimation {
+                        proxy.scrollTo(bookmark.messageID, anchor: .top)
+                    }
+                } label: {
+                    Text(bookmark.title)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if editingBookmarkID == bookmark.id {
+                Button("保存") {
+                    commitRenameBookmark(bookmarkID: bookmark.id)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    startRenameBookmark(bookmark)
+                } label: {
+                    Image(systemName: "pencil")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                deleteBookmark(bookmarkID: bookmark.id)
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private func chatPanel(proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 12) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(messages) { m in
+                        messageRow(m)
+                    }
+                    Color.clear
+                        .frame(height: 1)
+                        .id(bottomAnchorID)
                 }
                 .padding()
             }
+            .onAppear {
+                scrollToBottom(proxy: proxy, animated: false)
+            }
+            .onChange(of: messages.count) { _, _ in
+                scrollToBottom(proxy: proxy, animated: true)
+            }
+            .onChange(of: messages.last?.text ?? "") { _, _ in
+                scrollToBottom(proxy: proxy, animated: true)
+            }
 
-            HStack(spacing: 8) {
-                Button(speechIO.isListening ? "Stop" : "Mic") {
-                    Task {
-                        if speechIO.isListening {
-                            // Stop：停止录音，不清空文本；提交这一段语音插入状态
-                            speechIO.stopListening()
-                            sttAnchor = nil
-                            sttLen = 0
-                            return
-                        }
+            inputBar
+                .padding([.horizontal, .bottom])
+        }
+    }
 
-                        let ok = await speechIO.requestPermissions()
-                        guard ok else { return }
+    @ViewBuilder
+    private func messageRow(_ message: ChatMessage) -> some View {
+        HStack(alignment: .top) {
+            if message.role == .assistant {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(message.text)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
 
-                        speechIO.setLanguage(sttLang)
-
-                        // 开始录音：以“当前光标位置”作为锚点
-                        sttAnchor = selection.location
-                        sttLen = 0
-
-                        do {
-                            try speechIO.startListening { partial in
-                                guard speechIO.isListening else { return }
-                                insertOrReplaceSTT(partial)
-                            }
-                        } catch {
-                            print("Mic start error:", error.localizedDescription)
-                        }
+                    Button {
+                        toggleBookmark(for: message)
+                    } label: {
+                        Image(systemName: isBookmarked(message.id) ? "bookmark.fill" : "bookmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                 }
+                .id(message.id)
+                Spacer(minLength: 40)
+            } else {
+                Spacer(minLength: 40)
+                Text(message.text)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.leading)
+                    .padding(10)
+                    .background(Color.accentColor.opacity(0.20))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .id(message.id)
+            }
+        }
+    }
 
-                Picker("", selection: $sttLang) {
-                    Text("中").tag(SpeechIO.SpeechLang.zh)
-                    Text("EN").tag(SpeechIO.SpeechLang.en)
-                    Text("DE").tag(SpeechIO.SpeechLang.de)
-                }
-                .labelsHidden()
-                .frame(width: 60)
-
-                CursorTextView(
-                    text: $input,
-                    selection: $selection,
-                    height: $inputHeight,
-                    minHeight: 28,
-                    maxHeight: 120,
-                    followCursor: speechIO.isListening
-                )
-                .frame(height: inputHeight)
-                .fixedSize(horizontal: false, vertical: true)
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
-
-                Button("Send") {
-                    let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !t.isEmpty else { return }
-
+    private var inputBar: some View {
+        HStack(spacing: 8) {
+            Button(speechIO.isListening ? "Stop" : "Mic") {
+                Task {
                     if speechIO.isListening {
-                        speechIO.stopListening()  // Send 自动 stop
+                        speechIO.stopListening()
+                        sttAnchor = nil
+                        sttLen = 0
+                        return
                     }
 
-                    // Send：清空语音插入状态并清空文本
-                    sttAnchor = nil
+                    let ok = await speechIO.requestPermissions()
+                    guard ok else { return }
+
+                    speechIO.setLanguage(sttLang)
+                    sttAnchor = selection.location
                     sttLen = 0
 
-                    messages.append(.init(role: .user, text: t))
-                    input = ""
-                    selection = NSRange(location: 0, length: 0)
+                    do {
+                        try speechIO.startListening { partial in
+                            guard speechIO.isListening else { return }
+                            insertOrReplaceSTT(partial)
+                        }
+                    } catch {
+                        print("Mic start error:", error.localizedDescription)
+                    }
                 }
-                .keyboardShortcut(.return, modifiers: [])
             }
-            .padding([.horizontal, .bottom])
+
+            Picker("", selection: $sttLang) {
+                Text("中").tag(SpeechIO.SpeechLang.zh)
+                Text("EN").tag(SpeechIO.SpeechLang.en)
+                Text("DE").tag(SpeechIO.SpeechLang.de)
+            }
+            .labelsHidden()
+            .frame(width: 60)
+
+            CursorTextView(
+                text: $input,
+                selection: $selection,
+                height: $inputHeight,
+                minHeight: 28,
+                maxHeight: 120,
+                followCursor: speechIO.isListening
+            )
+            .frame(height: inputHeight)
+            .fixedSize(horizontal: false, vertical: true)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
+
+            Button("Send") {
+                let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { return }
+
+                if speechIO.isListening {
+                    speechIO.stopListening()
+                }
+
+                sttAnchor = nil
+                sttLen = 0
+                messages.append(.init(role: .user, text: t))
+                input = ""
+                selection = NSRange(location: 0, length: 0)
+            }
+            .keyboardShortcut(.return, modifiers: [])
         }
-        .frame(minWidth: 520, minHeight: 680)
     }
 
     // 把 partial 插入到锚点处，并“覆盖更新”锚点处上一轮 partial（避免重复堆叠）
@@ -234,5 +383,75 @@ struct ChatView: View {
 
         // 光标移动到插入段末尾（你继续说话就会在这里覆盖更新）
         selection = NSRange(location: anchor + sttLen, length: 0)
+    }
+
+    private func isBookmarked(_ messageID: UUID) -> Bool {
+        bookmarks.contains { $0.messageID == messageID }
+    }
+
+    private func toggleBookmark(for message: ChatMessage) {
+        guard message.role == .assistant else { return }
+        if let idx = bookmarks.firstIndex(where: { $0.messageID == message.id }) {
+            let removedID = bookmarks[idx].id
+            bookmarks.remove(at: idx)
+            if editingBookmarkID == removedID {
+                editingBookmarkID = nil
+                editingBookmarkTitle = ""
+            }
+            return
+        }
+        let bookmark = ChatBookmark(
+            id: UUID(),
+            messageID: message.id,
+            title: makeBookmarkTitle(from: message.text)
+        )
+        bookmarks.append(bookmark)
+    }
+
+    private func makeBookmarkTitle(from text: String) -> String {
+        let compact = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !compact.isEmpty else { return "未命名回复" }
+        return String(compact.prefix(6))
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        let action = {
+            proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+        }
+        if animated {
+            withAnimation { action() }
+        } else {
+            action()
+        }
+    }
+
+    private func startRenameBookmark(_ bookmark: ChatBookmark) {
+        editingBookmarkID = bookmark.id
+        editingBookmarkTitle = bookmark.title
+    }
+
+    private func commitRenameBookmark(bookmarkID: UUID) {
+        let newName = editingBookmarkTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty else {
+            editingBookmarkID = nil
+            editingBookmarkTitle = ""
+            return
+        }
+
+        if let idx = bookmarks.firstIndex(where: { $0.id == bookmarkID }) {
+            bookmarks[idx].title = String(newName.prefix(6))
+        }
+        editingBookmarkID = nil
+        editingBookmarkTitle = ""
+    }
+
+    private func deleteBookmark(bookmarkID: UUID) {
+        bookmarks.removeAll { $0.id == bookmarkID }
+        if editingBookmarkID == bookmarkID {
+            editingBookmarkID = nil
+            editingBookmarkTitle = ""
+        }
     }
 }
